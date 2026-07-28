@@ -92,7 +92,7 @@ enum { NetSupported, NetWMName, NetWMState, NetWMCheck,
        NetWMFullscreen, NetActiveWindow, NetWMWindowType,
        NetWMWindowTypeDialog, NetClientList, NetClientInfo, NetLast }; /* EWMH atoms */
 enum { WMProtocols, WMDelete, WMState, WMTakeFocus, WMLast }; /* default atoms */
-enum { ClkTagBar, ClkLtSymbol, ClkStatusText, ClkWinTitle,
+enum { ClkMenu, ClkTagBar, ClkLtSymbol, ClkStatusText, ClkWinTitle,
        ClkClientWin, ClkRootWin, ClkLast }; /* clicks */
 
 typedef union {
@@ -311,7 +311,10 @@ static pid_t winpid(Window w);
 /* variables */
 static const char broken[] = "broken";
 static char stext[256];
+static char ctext[256];  /* center status text */
 static char rawstext[256];
+static char rawctext[256];  /* raw center text for click handling */
+static int ctext_width = 0;  /* cached center text width */
 static int dwmblockssig;
 pid_t dwmblockspid = 0;
 static int screen;
@@ -578,20 +581,50 @@ buttonpress(XEvent *e)
 	}
 	if (ev->window == selmon->barwin) {
 		i = x = 0;
-		for (c = m->clients; c; c = c->next)
-			occ |= c->tags == 255 ? 0 : c->tags;
-		do {
-			/* do not reserve space for vacant tags */
-			if (!(occ & 1 << i || m->tagset[m->seltags] & 1 << i))
-				continue;
-			x += TEXTW(tags[i]);
-		} while (ev->x >= x && ++i < LENGTH(tags));
-		if (i < LENGTH(tags)) {
-			click = ClkTagBar;
-			arg.ui = 1 << i;
-		} else if (ev->x < x + TEXTW(selmon->ltsymbol))
+		/* Check for menu button click first */
+		int menuw = TEXTW("≡");
+		if (ev->x < menuw) {
+			click = ClkMenu;
+		} else {
+			x = menuw;  /* Start after menu button */
+			for (c = m->clients; c; c = c->next)
+				occ |= c->tags == 255 ? 0 : c->tags;
+			do {
+				/* do not reserve space for vacant tags */
+				if (!(occ & 1 << i || m->tagset[m->seltags] & 1 << i))
+					continue;
+				x += TEXTW(tags[i]);
+			} while (ev->x >= x && ++i < LENGTH(tags));
+			if (i < LENGTH(tags)) {
+				click = ClkTagBar;
+				arg.ui = 1 << i;
+			} else if (ev->x < x + TEXTW(selmon->ltsymbol))
 			click = ClkLtSymbol;
-		else if (ev->x > (x = selmon->ww - (int)TEXTW(stext) + lrpad)) {
+		else if (ctext_width > 0 &&
+		         ev->x >= (selmon->ww - ctext_width) / 2 &&
+		         ev->x <= (selmon->ww + ctext_width) / 2) {
+			/* Click in center status area */
+			click = ClkStatusText;
+			x = (selmon->ww - ctext_width) / 2;
+
+			char *text = rawctext;
+			int i = -1;
+			char ch;
+			dwmblockssig = 0;
+			while (text[++i]) {
+				if ((unsigned char)text[i] < ' ') {
+					ch = text[i];
+					text[i] = '\0';
+					x += TEXTW(text) - lrpad;
+					text[i] = ch;
+					text += i+1;
+					i = -1;
+					if (x >= ev->x) break;
+					dwmblockssig = ch;
+				}
+			}
+		} else if (ev->x > (x = selmon->ww - (int)TEXTW(stext) + lrpad)) {
+			/* Click in right status area */
 			click = ClkStatusText;
 
 			char *text = rawstext;
@@ -612,6 +645,7 @@ buttonpress(XEvent *e)
 			}
 		} else
 			click = ClkWinTitle;
+		}  /* end of menu button else */
 	} else if ((c = wintoclient(ev->window))) {
 		focus(c);
 		restack(selmon);
@@ -885,7 +919,7 @@ dirtomon(int dir)
 void
 drawbar(Monitor *m)
 {
-	int x, w, tw = 0;
+	int x, w, tw = 0, cw = 0;
 	int boxs = drw->fonts->h / 9;
 	int boxw = drw->fonts->h / 6 + 2;
 	unsigned int i, occ = 0, urg = 0;
@@ -899,6 +933,10 @@ drawbar(Monitor *m)
 		drw_setscheme(drw, scheme[SchemeNorm]);
 		tw = TEXTW(stext) - lrpad + 2; /* 2px right padding */
 		drw_text(drw, m->ww - tw, 0, tw, bh, 0, stext, 0);
+
+		/* calculate center width for later */
+		if (ctext[0])
+			cw = TEXTW(ctext);
 	}
 
 	for (c = m->clients; c; c = c->next) {
@@ -906,7 +944,14 @@ drawbar(Monitor *m)
 		if (c->isurgent)
 			urg |= c->tags;
 	}
+
+	/* Draw menu button at far left */
 	x = 0;
+	w = TEXTW("≡");
+	drw_setscheme(drw, scheme[SchemeNorm]);
+	drw_text(drw, x, 0, w, bh, lrpad / 2, "≡", 0);
+	x += w;
+
 	for (i = 0; i < LENGTH(tags); i++) {
 		/* do not draw vacant tags */
 		if (!(occ & 1 << i || m->tagset[m->seltags] & 1 << i))
@@ -917,21 +962,25 @@ drawbar(Monitor *m)
 		drw_text(drw, x, 0, w, bh, lrpad / 2, tags[i], urg & 1 << i);
 		x += w;
 	}
+	/* Layout symbol hidden
 	w = TEXTW(m->ltsymbol);
 	drw_setscheme(drw, scheme[SchemeNorm]);
 	x = drw_text(drw, x, 0, w, bh, lrpad / 2, m->ltsymbol, 0);
+	*/
 
 	if ((w = m->ww - tw - x) > bh) {
-		if (m->sel) {
-			drw_setscheme(drw, scheme[m == selmon ? SchemeSel : SchemeNorm]);
-			drw_text(drw, x, 0, w, bh, lrpad / 2, m->sel->name, 0);
-			if (m->sel->isfloating)
-				drw_rect(drw, x + boxs, boxs, boxw, boxw, m->sel->isfixed, 0);
-		} else {
-			drw_setscheme(drw, scheme[SchemeNorm]);
-			drw_rect(drw, x, 0, w, bh, 1, 1);
-		}
+		/* Fill empty space instead of window title */
+		drw_setscheme(drw, scheme[SchemeNorm]);
+		drw_rect(drw, x, 0, w, bh, 1, 1);
 	}
+
+	/* draw center status last so it's on top */
+	if (m == selmon && ctext[0]) {
+		cw = TEXTW(ctext);
+		drw_setscheme(drw, scheme[SchemeNorm]);
+		drw_text(drw, (m->ww - cw) / 2, 0, cw, bh, lrpad / 2, ctext, 0);
+	}
+
 	drw_map(drw, m->barwin, 0, 0, m->ww, bh);
 }
 
@@ -2394,10 +2443,33 @@ updatesizehints(Client *c)
 void
 updatestatus(void)
 {
-	if (!gettextprop(root, XA_WM_NAME, rawstext, sizeof(rawstext)))
+	char *delim;
+	char tempraw[256];
+	if (!gettextprop(root, XA_WM_NAME, tempraw, sizeof(tempraw))) {
 		strcpy(stext, "dwm-"VERSION);
-	else
-		copyvalidchars(stext, rawstext);
+		ctext[0] = '\0';
+		rawctext[0] = '\0';
+		rawstext[0] = '\0';
+	} else {
+		/* Check for center delimiter ;; */
+		if ((delim = strstr(tempraw, ";;"))) {
+			*delim = '\0';
+			strncpy(rawctext, tempraw, sizeof(rawctext) - 1);
+			rawctext[sizeof(rawctext) - 1] = '\0';
+			strncpy(rawstext, delim + 2, sizeof(rawstext) - 1);
+			rawstext[sizeof(rawstext) - 1] = '\0';
+			copyvalidchars(ctext, rawctext);
+			copyvalidchars(stext, rawstext);
+			ctext_width = TEXTW(ctext);
+		} else {
+			strncpy(rawstext, tempraw, sizeof(rawstext) - 1);
+			rawstext[sizeof(rawstext) - 1] = '\0';
+			copyvalidchars(stext, rawstext);
+			ctext[0] = '\0';
+			rawctext[0] = '\0';
+			ctext_width = 0;
+		}
+	}
 	drawbar(selmon);
 }
 
